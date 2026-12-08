@@ -3,6 +3,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
+*.coverage
 coverage.xml
 htmlcov/
 *.py[cod]
