@@ -67,7 +67,7 @@ def process_data(df):
 # STREAMLIT UI
 st.set_page_config(page_title="Construction Delay Risk System", layout="wide")
 
-st.title("🏗️ Construction Delay Risk Prediction System")
+st.title("Construction Delay Survey Analytics (Synthetic Composite Demo)")
 st.write("Interactive dashboard for analyzing construction delay factors.")
 
 df = None

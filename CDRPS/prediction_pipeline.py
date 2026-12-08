@@ -91,12 +91,16 @@ def predict_delay_risk(input_dict: Dict[str, float]) -> float:
 
 
 def categorize_risk(score: float) -> str:
-    if score < 2.0:
-        return "Low Risk"
-    elif score < 3.5:
-        return "Medium Risk"
-    else:
-        return "High Risk"
+    """Retain only a clearly provisional synthetic composite label.
+
+    This function is for demo display, not construction-delay classification.
+    The former 2.0/3.5 thresholds are not ground-truth validated.
+    """
+    if score < 0.34:
+        return "Illustrative Low Synthetic Composite"
+    if score < 0.67:
+        return "Illustrative Medium Synthetic Composite"
+    return "Illustrative High Synthetic Composite"
 
 
 

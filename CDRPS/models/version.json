@@ -2,5 +2,10 @@
   "active_version": "v1",
   "history": [],
   "rollback_target": null,
-  "notes": "Sprint 7 placeholder version metadata"
+  "notes": "Sprint 7 placeholder version metadata",
+  "status": "legacy_raw_mean_synthetic_target_not_enabled",
+  "python": "3.11",
+  "scikit_learn": "1.9.1",
+  "ground_truth_validation": false,
+  "current_normalized_index_compatible": false
 }

@@ -1,4 +1,15 @@
 {
+  "_data_status": {
+    "target_status": "synthetic",
+    "ground_truth_label": false,
+    "validated_prediction": false,
+    "risk_index_status": "This packaged model predates the current normalized index. It was trained against a legacy raw-mean synthetic target and does not reconstruct the current min-max composite.",
+    "artifact_current_index_compatible": false,
+    "artifact_enabled_in_app": false,
+    "historical_reconstruction_metrics": "Removed: previous MAE, RMSE, and R2 values referred to the legacy synthetic target and are not predictive performance.",
+    "privacy_status": "UNVERIFIED",
+    "unit_of_analysis": "Survey respondent or record; project-level applicability is UNVERIFIED"
+  },
   "model_type": "RandomForestRegressor",
   "n_estimators": 300,
   "trained_on_rows": 143,
@@ -55,11 +66,6 @@
     "Respondant Information.4",
     "Respondant Information.5"
   ],
-  "metrics": {
-    "MAE": 0.11093576097786295,
-    "RMSE": 0.15418418249109736,
-    "R2": 0.9438193207813163
-  },
   "skew_transform": {
     "method": "yeo-johnson",
     "threshold": 1.0,
@@ -130,5 +136,13 @@
       "0": 1.0,
       "2": 1.0
     }
+  },
+  "environment": {
+    "python": "3.11",
+    "scikit_learn": "1.9.1",
+    "pandas": "3.1.2",
+    "numpy": "2.4.6",
+    "artifact_resaved": true,
+    "artifact_status": "Synthetic composite reconstruction; not retrained on a real delay outcome."
   }
 }
