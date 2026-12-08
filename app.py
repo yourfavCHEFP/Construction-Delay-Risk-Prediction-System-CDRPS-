@@ -22,14 +22,21 @@ from CDRPS.prediction_pipeline import (
 )
 from CDRPS.shap_explain import explanation_text, top_contributors
 from CDRPS.src.validation.schema_validator import run_validation
+from CDRPS.src.ingestion.file_loader import (
+    MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_COLUMNS,
+    MAX_UPLOAD_ROWS,
+    load_upload_bytes,
+    validate_upload_bytes,
+)
+from CDRPS.src.preparation.risk_pipeline import RiskPipelineError, run_risk_pipeline
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.preprocessing import StandardScaler
 
 
-st.set_page_config(page_title="Construction Delay Risk System", layout="wide")
+st.set_page_config(page_title="Construction Delay Survey Analytics", layout="wide")
 
 logger = logging.getLogger("cdrps.app")
 if not logger.handlers:
@@ -73,9 +80,9 @@ def _authorize_page(page_name: str) -> bool:
 
     role = st.session_state.get("user_role", "guest")
     page_access = {
-        "admin": {"Predictions", "Visual Insights", "SHAP Visualizations", "Metadata Visualizations", "Risk Summary Visualizations", "Risk Category Visualizations", "Risk Distribution Visualizations", "Factor Impact Visualizations", "Delay Risk Prediction"},
-        "user": {"Predictions", "Visual Insights", "Delay Risk Prediction"},
-        "guest": {"Delay Risk Prediction"},
+        "admin": {"PCA Visualization", "Cluster Analysis", "Synthetic Composite Summary", "Raw Data"},
+        "user": {"PCA Visualization", "Cluster Analysis", "Synthetic Composite Summary", "Raw Data"},
+        "guest": {"PCA Visualization", "Cluster Analysis", "Synthetic Composite Summary", "Raw Data"},
     }
 
     allowed = page_access.get(role, page_access["guest"])
@@ -93,6 +100,7 @@ st.session_state.setdefault("user_name", "guest")
 st.session_state.setdefault("language", "en")
 st.session_state.setdefault("region", "global")
 st.session_state.setdefault("currency", "USD")
+st.session_state.setdefault("risk_pipeline_metadata", None)
 
 
 def _localization_context() -> dict[str, str]:
@@ -106,15 +114,15 @@ def _localization_context() -> dict[str, str]:
 def _localized_text(key: str, default: str) -> str:
     translations = {
         "en": {
-            "dashboard_title": "Construction Delay Risk Prediction System",
+            "dashboard_title": "Construction Delay Survey Analytics and Risk-Index Dashboard",
             "dashboard_caption": "Validation issues are shown immediately after upload.",
         },
         "es": {
-            "dashboard_title": "Sistema de Predicción de Riesgo de Retraso en Construcción",
+            "dashboard_title": "Analítica de Encuestas de Retrasos en Construcción",
             "dashboard_caption": "Los problemas de validación se muestran inmediatamente después de cargar el archivo.",
         },
         "fr": {
-            "dashboard_title": "Système de prédiction du risque de retard de construction",
+            "dashboard_title": "Analyse des enquêtes sur les retards de construction",
             "dashboard_caption": "Les problèmes de validation sont affichés immédiatement après le chargement.",
         },
     }
@@ -147,67 +155,17 @@ if _locale_enabled():
     st.session_state["currency"] = st.sidebar.selectbox("Currency", ["USD", "EUR", "GBP", "AED"], index=["USD", "EUR", "GBP", "AED"].index(st.session_state.get("currency", "USD")))
 
 
-@st.cache_data
 def detect_encoding(file_bytes):
     result = chardet.detect(file_bytes)
     return result.get("encoding") or "utf-8"
 
 
-@st.cache_data
 def load_uploaded_file(file_bytes, file_name, encoding):
-    file_name = (file_name or "").lower()
-    if file_name.endswith(".csv"):
-        return pd.read_csv(io.BytesIO(file_bytes), encoding=encoding, engine="python")
-
-    if file_name.endswith(".xlsx") or file_name.endswith(".xls"):
-        return pd.read_excel(io.BytesIO(file_bytes))
-
-    raise ValueError("Unsupported file format. Please upload CSV or Excel files.")
+    return load_upload_bytes(file_bytes, file_name, encoding)
 
 
-@st.cache_data
 def process_data(df):
-    df = df.copy()
-
-    # Convert only columns that have at least one numeric-like value.
-    # This avoids pandas-version differences around errors="ignore".
-    for column in df.columns:
-        if pd.api.types.is_numeric_dtype(df[column]):
-            continue
-        converted = pd.to_numeric(df[column], errors="coerce")
-        if converted.notna().any():
-            df[column] = converted
-
-    numeric_df = df.select_dtypes(include=["number"])
-    if numeric_df.empty:
-        raise ValueError("The uploaded file does not contain numeric columns to analyze.")
-
-    imputer = SimpleImputer(strategy="mean")
-    X_imputed = imputer.fit_transform(numeric_df)
-
-    non_constant_mask = X_imputed.var(axis=0) > 0
-    X_imputed = X_imputed[:, non_constant_mask]
-    numeric_df = numeric_df.loc[:, numeric_df.columns[non_constant_mask]]
-
-    if numeric_df.shape[1] < 2:
-        raise ValueError("At least two non-constant numeric columns are required for PCA.")
-
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X_imputed)
-
-    pca = PCA(n_components=2)
-    pca_components = pca.fit_transform(X_scaled)
-
-    df["PC1"] = pca_components[:, 0]
-    df["PC2"] = pca_components[:, 1]
-
-    kmeans = KMeans(n_clusters=4, random_state=42, n_init="auto")
-    df["Cluster"] = kmeans.fit_predict(pca_components)
-
-    feature_cols = numeric_df.columns
-    df["Delay_Risk_Index"] = df[feature_cols].mean(axis=1)
-
-    return df
+    return run_risk_pipeline(df).df
 
 
 def build_prediction_pdf(df_export: pd.DataFrame) -> bytes:
@@ -249,8 +207,16 @@ def ensure_prediction_history_state():
         st.session_state["prediction_history"] = []
 
 
-st.title(_localized_text("dashboard_title", "🏗️ Construction Delay Risk Prediction System"))
-st.write("Interactive dashboard for analyzing construction delay factors.")
+st.title(_localized_text("dashboard_title", "Construction Delay Survey Analytics"))
+st.warning(
+    "Survey analytics demo only: the Delay Risk Index is a synthetic composite of "
+    "numeric survey columns, not a measured construction-delay outcome. There is "
+    "no real label, calibrated probability, ground-truth validation, or forecast."
+)
+st.caption(
+    "The unit of analysis is the uploaded respondent or record, not necessarily a "
+    "construction project. Do not treat clusters or index values as verified project risk."
+)
 st.caption(_localized_text("dashboard_caption", "Validation issues are shown immediately after upload."))
 
 uploaded_file = st.file_uploader("Upload CSV/Excel", type=["csv", "xlsx", "xls"])
@@ -267,17 +233,8 @@ page = st.sidebar.radio(
     [
         "PCA Visualization",
         "Cluster Analysis",
-        "Delay Risk Index",
+        "Synthetic Composite Summary",
         "Raw Data",
-        "Predictions",
-        "Visual Insights",
-        "SHAP Visualizations",
-        "Metadata Visualizations",
-        "Risk Summary Visualizations",
-        "Risk Category Visualizations",
-        "Risk Distribution Visualizations",
-        "Factor Impact Visualizations",
-        "Delay Risk Prediction",
     ],
 )
 
@@ -297,6 +254,7 @@ if uploaded_file is not None:
 
     try:
         file_bytes = uploaded_file.getvalue()
+        validate_upload_bytes(file_bytes, uploaded_file.name)
         encoding = detect_encoding(file_bytes) if encoding_choice == "auto-detect" else encoding_choice
         required_columns = [
             col.strip() for col in required_columns_input.split(",") if col.strip()
@@ -352,14 +310,44 @@ if uploaded_file is not None:
 
         df = df_raw.copy()
 
-        if df.shape[0] > 5000:
-            df = df.sample(5000, random_state=42)
+        sampled = df.shape[0] > MAX_UPLOAD_ROWS
+        if sampled:
+            df = df.sample(MAX_UPLOAD_ROWS, random_state=42)
+            st.warning(
+                f"Sample used: only {MAX_UPLOAD_ROWS:,} of {df_raw.shape[0]:,} rows "
+                "were analyzed. Results do not cover the full uploaded file."
+            )
 
         with st.spinner("Processing data..."):
-            df = process_data(df)
+            pipeline_result = run_risk_pipeline(df)
+            df = pipeline_result.df
+            st.session_state["risk_pipeline_metadata"] = {
+                "analyzed_rows": len(df),
+                "source_rows": df_raw.shape[0],
+                "sampled": sampled,
+                "included_columns": pipeline_result.included_columns,
+                "excluded_columns": pipeline_result.excluded_columns,
+                "all_missing_columns": pipeline_result.all_missing_columns,
+                "constant_columns": pipeline_result.constant_columns,
+                "pca_explained_variance_ratio": pipeline_result.pca_explained_variance_ratio,
+                "pca_cumulative_variance": pipeline_result.pca_cumulative_variance,
+                "cluster_selection": pipeline_result.cluster_k_selection,
+                "synthetic_composite": True,
+            }
         _log_event(logging.INFO, "data_processed", rows=len(df), columns=len(df.columns))
 
-        st.success("✅ File uploaded and processed successfully!")
+        st.success("File uploaded. Survey analysis completed.")
+        pca_meta = st.session_state["risk_pipeline_metadata"]
+        st.caption(
+            f"PCA variance: {pca_meta['pca_cumulative_variance']:.1%} cumulative "
+            f"(PC1 {pca_meta['pca_explained_variance_ratio'][0]:.1%}"
+            + (
+                f", PC2 {pca_meta['pca_explained_variance_ratio'][1]:.1%}"
+                if len(pca_meta["pca_explained_variance_ratio"]) > 1
+                else ""
+            )
+            + "). PCA and clusters are descriptive, not validated project risk."
+        )
 
     except Exception as exc:
         st.error(f"❌ Failed to read CSV or process data: {exc}")
@@ -370,6 +358,7 @@ if df is None:
 
 elif page == "PCA Visualization":
     st.subheader("PCA Scatter Plot")
+    st.caption("Two PCA components reduce the included numeric survey columns. These axes are descriptive and do not measure construction delay.")
     fig = px.scatter(
         df,
         x="PC1",
@@ -382,6 +371,7 @@ elif page == "PCA Visualization":
 
 elif page == "Cluster Analysis":
     st.subheader("Cluster Profiles")
+    st.caption("Cluster labels are descriptive groupings selected by silhouette/KMeans diagnostics. They are not objective risk categories.")
     cluster_profiles = df.groupby("Cluster").mean(numeric_only=True)
     fig = px.imshow(
         cluster_profiles,
@@ -391,8 +381,18 @@ elif page == "Cluster Analysis":
     )
     st.plotly_chart(fig, use_container_width=True)
 
-elif page == "Delay Risk Index":
-    st.subheader("Delay Risk Index Distribution")
+elif page == "Synthetic Composite Summary":
+    st.subheader("Synthetic Composite Summary")
+    st.caption(
+        "Formula: for each retained numeric column j, z_ij=(x_ij-min_j)/(max_j-min_j) "
+        "after mean imputing missing values; Delay_Risk_Index_i=mean_j(z_ij). "
+        "Minima/maxima come from this analyzed upload (or its sample), so values are dataset-relative. "
+        "This is a 0-1 synthetic composite, not a probability or measured construction-delay outcome."
+    )
+    st.caption(
+        "The formula assumes higher values indicate higher reported delay pressure. "
+        "Identifier and demographic columns are excluded. It has not been validated against ground truth."
+    )
     fig = px.histogram(
         df,
         x="Delay_Risk_Index",
@@ -402,18 +402,18 @@ elif page == "Delay Risk Index":
     )
     st.plotly_chart(fig, use_container_width=True)
 
-    st.subheader("Top 20 High-Risk Respondents")
+    st.subheader("Top 20 Composite Scores")
     st.dataframe(df.sort_values("Delay_Risk_Index", ascending=False).head(20))
 
 elif page == "Raw Data":
     st.subheader("Uploaded Dataset")
     st.dataframe(df)
 
-elif page == "Predictions":
-    st.subheader("Predictions")
+elif page == "__legacy_predictions_disabled__":
+    st.subheader("Legacy Reconstruction Page Disabled")
     ensure_prediction_history_state()
     st.markdown("### Predictions Table")
-    st.caption("Prediction history is captured from the Delay Risk Prediction page.")
+    st.caption("Reconstruction history is captured from the Composite Reconstruction Demo page.")
 
     history_df = pd.DataFrame(st.session_state["prediction_history"])
     if history_df.empty:
@@ -574,8 +574,7 @@ elif page == "Visual Insights":
         col_a, col_b, col_c = st.columns(3)
         col_a.metric("Average Risk", f"{df['Delay_Risk_Index'].mean():.2f}")
         col_b.metric("Median Risk", f"{df['Delay_Risk_Index'].median():.2f}")
-        high_risk_count = int((df["Delay_Risk_Index"] >= 3.5).sum())
-        col_c.metric("High-Risk Records", f"{high_risk_count}")
+        col_c.caption("Threshold-based high-risk counts are intentionally disabled.")
 
     visual_insights_pipeline_slot = st.container()
     with visual_insights_pipeline_slot:
@@ -600,8 +599,8 @@ elif page == "Visual Insights":
             risk_distribution_chart_render_slot = st.empty()
             risk_distribution_chart_description_slot = st.empty()
 
-elif page == "SHAP Visualizations":
-    st.subheader("SHAP Visualizations")
+elif page == "__legacy_shap_disabled__":
+    st.subheader("Legacy Reconstruction Attribution Page Disabled")
     top5 = st.session_state.get("shared_shap_values")
     if top5 is None or len(top5) == 0:
         st.info("Run a prediction first to view SHAP visualizations.")
@@ -642,8 +641,8 @@ elif page == "Metadata Visualizations":
             fig_meta = px.bar(metric_df, x="Metric", y="Value", title="Model Metrics")
             st.plotly_chart(fig_meta, use_container_width=True)
 
-elif page == "Risk Summary Visualizations":
-    st.subheader("Risk Summary Visualizations")
+elif page == "__legacy_risk_summary_disabled__":
+    st.subheader("Legacy Risk Summary Page Disabled")
     ensure_prediction_history_state()
     history_df = pd.DataFrame(st.session_state["prediction_history"])
     if history_df.empty:
@@ -653,15 +652,15 @@ elif page == "Risk Summary Visualizations":
         s1, s2, s3 = st.columns(3)
         s1.metric("Total Predictions", len(history_df))
         s2.metric("Average Score", f"{history_df['risk_score'].mean():.2f}")
-        s3.metric("High Risk Count", int((history_df["risk_category"] == "High Risk").sum()))
+        s3.metric("Illustrative High-Composite Count", int((history_df["risk_category"] == "Illustrative High Synthetic Composite").sum()))
 
         trend_df = history_df.reset_index().rename(columns={"index": "Run"})
         fig_trend = px.line(trend_df, x="Run", y="risk_score", title="Risk Score Trend")
         st.plotly_chart(fig_trend, use_container_width=True)
         st.caption("Insight: use this trend to monitor whether risk signals are worsening or improving.")
 
-elif page == "Risk Category Visualizations":
-    st.subheader("Risk Category Visualizations")
+elif page == "__legacy_category_disabled__":
+    st.subheader("Legacy Category Page Disabled")
     ensure_prediction_history_state()
     history_df = pd.DataFrame(st.session_state["prediction_history"])
     if history_df.empty:
@@ -677,8 +676,8 @@ elif page == "Risk Category Visualizations":
         st.plotly_chart(fig_cat_pie, use_container_width=True)
         st.caption("Insight: category balance helps prioritize mitigation resources.")
 
-elif page == "Risk Distribution Visualizations":
-    st.subheader("Risk Distribution Visualizations")
+elif page == "__legacy_distribution_disabled__":
+    st.subheader("Legacy Distribution Page Disabled")
     ensure_prediction_history_state()
     history_df = pd.DataFrame(st.session_state["prediction_history"])
     if history_df.empty:
@@ -691,8 +690,8 @@ elif page == "Risk Distribution Visualizations":
         fig_density.update_layout(title="Risk Score vs Confidence Density")
         st.plotly_chart(fig_density, use_container_width=True)
 
-elif page == "Factor Impact Visualizations":
-    st.subheader("Factor Impact Visualizations")
+elif page == "__legacy_factor_impact_disabled__":
+    st.subheader("Legacy Factor Attribution Page Disabled")
     top5 = st.session_state.get("shared_shap_values")
     if top5 is None or len(top5) == 0:
         st.info("Run a prediction first to view factor impact visualizations.")
@@ -711,13 +710,17 @@ elif page == "Factor Impact Visualizations":
         st.plotly_chart(fig_factor, use_container_width=True)
         st.dataframe(impact_df[["Feature", "SHAP Value", "Abs Impact"]], use_container_width=True)
 
-elif page == "Delay Risk Prediction":
-    st.subheader("Delay Risk Prediction")
-    st.write("Adjust the project factors to estimate the delay risk index.")
+elif page == "__disabled_historical_reconstruction__":
+    st.subheader("Historical Reconstruction Disabled")
+    st.warning(
+        "This page reconstructs the packaged synthetic composite with a RandomForest "
+        "model. It is an illustrative component-attribution demonstration, not a "
+        "construction-delay forecast, calibrated confidence score, or ground-truth validation."
+    )
     ensure_prediction_history_state()
 
     if df is None:
-        st.error("Please upload and process a dataset before running predictions.")
+        st.error("Please upload and process a dataset before running the reconstruction demonstration.")
         st.stop()
     assert df is not None
     prediction_df = cast(pd.DataFrame, df)
@@ -745,7 +748,7 @@ elif page == "Delay Risk Prediction":
                 value=default_val,
             )
 
-    if st.button("Predict Delay Risk"):
+    if st.button("Run Composite Reconstruction"):
         backend_pipeline_ui = st.container()
         with backend_pipeline_ui:
             st.markdown("### Integration Pipeline Placeholders")
@@ -773,7 +776,7 @@ elif page == "Delay Risk Prediction":
 
         result_display = st.container()
         with result_display:
-            st.markdown("### Prediction Result")
+            st.markdown("### Reconstruction Result")
             risk_score_slot = st.empty()
             risk_category_slot = st.empty()
 
@@ -794,7 +797,7 @@ elif page == "Delay Risk Prediction":
             contributors_visual_slot = st.empty()
 
         try:
-            with st.spinner("Predicting delay risk..."):
+            with st.spinner("Reconstructing composite score..."):
                 logger.info("Running prediction pipeline")
                 score = predict_delay_risk(user_inputs)
                 category = categorize_risk(score)
@@ -805,22 +808,22 @@ elif page == "Delay Risk Prediction":
             st.error(f"Prediction flow failed: {exc}")
             st.stop()
 
-        risk_score_slot.success(f"Predicted Delay Risk Index: **{score:.2f}**")
-        risk_category_slot.info(f"Risk Category: **{category}**")
+        risk_score_slot.success(f"Reconstructed Composite: **{score:.2f}**")
+        risk_category_slot.info(f"Synthetic composite label: **{category}**")
 
         with risk_summary_score_slot.container():
-            st.metric("Risk Score", f"{score:.2f}")
+            st.metric("Synthetic Composite Reconstruction", f"{score:.2f}")
 
         with risk_summary_category_slot.container():
-            st.metric("Risk Category", category)
+            st.metric("Illustrative Threshold Label", category)
 
         with risk_summary_confidence_slot.container():
-            st.metric("Confidence Score", f"{confidence:.2f}")
+            st.metric("Model Agreement Demonstration (not probability)", f"{confidence:.2f}")
 
         badge_color = "#2A9D8F"
-        if category == "Medium Risk":
+        if category == "Illustrative Medium Synthetic Composite":
             badge_color = "#E9C46A"
-        elif category == "High Risk":
+        elif category == "Illustrative High Synthetic Composite":
             badge_color = "#E76F51"
 
         with risk_summary_indicator_slot.container():
@@ -828,7 +831,7 @@ elif page == "Delay Risk Prediction":
                 (
                     "<div style='padding:0.6rem 0.8rem;border-radius:0.5rem;"
                     f"background:{badge_color};color:#111;font-weight:700;width:fit-content;'>"
-                    f"Risk Indicator: {category}</div>"
+                    f"Illustrative Composite Label: {category}</div>"
                 ),
                 unsafe_allow_html=True,
             )
@@ -836,7 +839,7 @@ elif page == "Delay Risk Prediction":
         with risk_summary_factors_slot.container():
             st.markdown("Top factors are listed in the section below.")
 
-        st.subheader("Top 5 Contributing Factors")
+        st.subheader("Top 5 Reconstruction Component Attributions")
         with contributors_list_slot.container():
             st.dataframe(top5, use_container_width=True)
 
@@ -844,7 +847,7 @@ elif page == "Delay Risk Prediction":
             for _, row in top5.iterrows():
                 feat = row["Feature"]
                 val = row["SHAP Value"]
-                st.write(f"- **{feat.replace('_', ' ')}** -> SHAP impact: {val:.4f}")
+                st.write(f"- **{feat.replace('_', ' ')}** -> reconstruction component attribution: {val:.4f}")
 
         with contributors_visual_slot.container():
             top5_chart = top5.copy()
@@ -854,17 +857,17 @@ elif page == "Delay Risk Prediction":
                 x="Abs Impact",
                 y="Feature",
                 orientation="h",
-                title="Top Contributing Factors by Absolute SHAP Impact",
+                title="Top Reconstruction Component Attributions",
                 color="Abs Impact",
                 color_continuous_scale="OrRd",
             )
             st.plotly_chart(fig_top5, use_container_width=True)
 
-        st.markdown("### Explanation Summary")
+        st.markdown("### Reconstruction Attribution Summary")
         contributor_pairs = list(top5[["Feature", "SHAP Value"]].itertuples(index=False, name=None))
         st.info(explanation_text(contributor_pairs))
 
-        st.markdown("### Global Feature Importance")
+        st.markdown("### Reconstruction Feature Importance")
         model, scaler, feature_columns = load_artifacts()
 
         background_df = prediction_df.reindex(columns=feature_columns).copy()
@@ -882,32 +885,14 @@ elif page == "Delay Risk Prediction":
         st.pyplot(fig2)
         plt.close(fig2)
 
-        metrics = {"MAE": None, "RMSE": None, "R2": None}
-        if "Delay_Risk_Index" in prediction_df.columns:
-            eval_X = prediction_df.reindex(columns=feature_columns).copy()
-            eval_X = eval_X.apply(pd.to_numeric, errors="coerce")
-            eval_X = eval_X.fillna(eval_X.mean(numeric_only=True)).fillna(0.0)
-
-            y_true = pd.to_numeric(prediction_df["Delay_Risk_Index"], errors="coerce")
-            valid_mask = ~y_true.isna()
-            if valid_mask.any():
-                X_scaled_eval = scaler.transform(eval_X.loc[valid_mask].values)
-                y_pred_eval = model.predict(X_scaled_eval)
-                y_true_eval = y_true.loc[valid_mask].values
-                metrics = {
-                    "MAE": float(mean_absolute_error(y_true_eval, y_pred_eval)),
-                    "RMSE": float(np.sqrt(mean_squared_error(y_true_eval, y_pred_eval))),
-                    "R2": float(r2_score(y_true_eval, y_pred_eval)),
-                }
-
         metadata = {
             "model_type": type(model).__name__,
             "n_estimators": getattr(model, "n_estimators", None),
             "trained_on_rows": int(len(prediction_df)),
             "trained_on_features": feature_columns,
-            "metrics": metrics,
+            "status": "Historical synthetic-target reconstruction; disabled in navigation.",
         }
-        st.markdown("### Model Metadata")
+        st.markdown("### Reconstruction Model Metadata")
         st.json(metadata)
 
         prediction_result = {
